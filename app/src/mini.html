@@ -139,8 +139,13 @@ if (preferred !== "normal" && !STYLES.includes(preferred)) preferred = "normal";
 let applied = null;
 
 // 没有计时、或结束后还要处理（清除/重试/放弃）时，回到普通模式，因为迷你模式没有这些按钮
+// 循环模式开着时，番茄/休息一到点后台会马上接下一段：别为这一小会儿切回普通模式，
+// 否则每个循环窗口都要 紧凑→普通→紧凑 地来回改尺寸。出错（写入失败）、要备注、重启恢复的状态才回普通模式
+let loopOn = false;
+const refreshLoop = () => invoke("get_config").then((c) => { loopOn = !!(c && c.cycle && c.cycle.enabled); }).catch(() => {});
 function effectiveMode() {
-  const live = (st && st.status !== "finished") || (!st && !!last);
+  const looping = loopOn && !!st && st.status === "finished" && st.completed && !st.awaiting_note && !st.error && !st.recovered;
+  const live = (st && st.status !== "finished") || (!st && !!last) || looping;
   return live ? preferred : "normal";
 }
 function applyMode() {
@@ -310,8 +315,10 @@ compactEl.addEventListener("mousemove", (e) => {
 compactEl.addEventListener("mouseleave", () => setHover(false));
 window.addEventListener("blur", () => setHover(false));
 
-window.__TAURI__.event.listen("timer-changed", load);
+window.__TAURI__.event.listen("timer-changed", () => { refreshLoop(); load(); });
 setInterval(render, 250);
+setInterval(refreshLoop, 3000);
+refreshLoop();
 load();
 </script>
 </body>

@@ -26,6 +26,8 @@ pub(crate) struct Config {
     pub micro_break: micro_break::Settings,
     #[serde(default)]
     pub force_break: force_break::ForceBreak,
+    #[serde(default)]
+    pub cycle: timer::CycleCfg,
 }
 
 fn default_true() -> bool {
@@ -43,6 +45,7 @@ impl Default for Config {
             sync_enabled: true,
             micro_break: micro_break::Settings::default(),
             force_break: force_break::ForceBreak::default(),
+            cycle: timer::CycleCfg::default(),
         }
     }
 }
@@ -137,6 +140,7 @@ fn get_config(app: tauri::AppHandle) -> Result<Config, String> {
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, config: Config) -> Result<(), String> {
     config.micro_break.validate()?;
+    config.cycle.validate()?;
     mcp::set_api_token(&config.api_token);
     let path = config_dir(&app)?.join("config.json");
     let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
@@ -448,6 +452,7 @@ fn main() {
             notes::open_notes,
             timer::open_mini,
             timer::set_mini_mode,
+            timer::recall_mini,
             open_tz_settings,
             sync::sync_status,
             sync::sync_now,

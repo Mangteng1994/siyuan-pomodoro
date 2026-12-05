@@ -54,6 +54,9 @@ pub struct TimerState {
     /// 上一个专注的计划时长（毫秒）：休息结束后用它当接续番茄的默认时长
     #[serde(default)]
     pub work_ms: Option<i64>,
+    /// 循环模式：这一轮里已经完成的番茄数，决定第几个番茄之后接长休息。手动开始新番茄时清零
+    #[serde(default)]
+    pub cycle_count: u32,
     /// 以下两项只在内存里，不落盘
     #[serde(default)]
     pub writing: bool,
@@ -66,6 +69,96 @@ pub struct TimerState {
 
 fn default_kind() -> String {
     "work".to_string()
+}
+
+/// 循环模式设置（存在 config.json 里，后台线程每 250ms 读一次）。
+/// 开启后：番茄自然到点并写入记录后，自动按下面的时长进入休息；休息走完后自动开始下一个番茄。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CycleCfg {
+    pub enabled: bool,
+    /// 短休息分钟数
+    pub short_min: f64,
+    /// 长休息分钟数
+    pub long_min: f64,
+    /// 每完成几个番茄接一次长休息（和原版插件的“长休息间隔”一致，默认 4）
+    pub long_every: u32,
+}
+
+impl Default for CycleCfg {
+    fn default() -> Self {
+        CycleCfg { enabled: false, short_min: 5.0, long_min: 15.0, long_every: 4 }
+    }
+}
+
+impl CycleCfg {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.short_min > 0.0 && self.short_min <= 1440.0) || !(self.long_min > 0.0 && self.long_min <= 1440.0) {
+            return Err("循环模式的休息时长需为 0 到 1440 分钟".to_string());
+        }
+        if self.long_every < 1 || self.long_every > 99 {
+            return Err("长休息间隔需为 1 到 99 个番茄".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// 开一个新的计时状态：几处入口（手动开始、手动休息、接续、循环）共用，免得字段漏填。
+fn fresh_state(task: TaskRef, planned_ms: i64, kind: &str, port: u16, work_ms: i64, cycle_count: u32, now: i64) -> TimerState {
+    TimerState {
+        task,
+        planned_ms,
+        started_at: now,
+        paused_total: 0,
+        paused_at: None,
+        status: Status::Running,
+        actual_ms: 0,
+        completed: false,
+        ended_at: 0,
+        written: false,
+        session_id: None,
+        duration: None,
+        kind: kind.to_string(),
+        awaiting_note: false,
+        note: String::new(),
+        port,
+        work_ms: Some(work_ms),
+        cycle_count,
+        writing: false,
+        error: None,
+        recovered: false,
+    }
+}
+
+/// 循环模式的下一步：只有“自然到点、记录已写入、没有待处理的事”才自动接下去。
+/// - 提前点“结束”的番茄不会自动接（用户主动停了，循环就断开）
+/// - 程序重启后恢复出来的已结束状态不会自动接（`recovered`），免得开机就自己开始计时
+/// - 写入失败时等重试成功后再接，记录不能丢
+fn loop_next(prev: &TimerState, cfg: &CycleCfg, now: i64) -> Option<TimerState> {
+    if !cfg.enabled
+        || prev.status != Status::Finished
+        || !prev.written
+        || !prev.completed
+        || prev.writing
+        || prev.awaiting_note
+        || prev.error.is_some()
+        || prev.recovered
+    {
+        return None;
+    }
+    let work_ms = prev.work_ms.unwrap_or(25 * 60_000);
+    let every = cfg.long_every.max(1);
+    if prev.kind == "work" {
+        let count = prev.cycle_count + 1;
+        let long = count % every == 0;
+        let minutes = if long { cfg.long_min } else { cfg.short_min };
+        let minutes = if minutes > 0.0 { minutes } else if long { 15.0 } else { 5.0 };
+        let planned = (minutes * 60000.0).round() as i64;
+        let kind = if long { "longBreak" } else { "shortBreak" };
+        Some(fresh_state(prev.task.clone(), planned, kind, prev.port, work_ms, count, now))
+    } else {
+        Some(fresh_state(prev.task.clone(), work_ms, "work", prev.port, work_ms, prev.cycle_count, now))
+    }
 }
 
 /// 记录写入失败后的自动重试间隔
@@ -210,6 +303,8 @@ pub fn init(app: &mut tauri::App) -> Result<(), String> {
             last_try = std::time::Instant::now();
             spawn_write(handle.clone(), shared.clone());
         }
+        // 每 250ms 读一次 config：循环模式、强制模式都靠它
+        let config = crate::read_config(&handle);
         let finished = {
             let mut g = shared.lock().unwrap();
             match g.as_mut() {
@@ -219,9 +314,14 @@ pub fn init(app: &mut tauri::App) -> Result<(), String> {
                     s.actual_ms = s.planned_ms;
                     s.completed = true;
                     s.ended_at = s.started_at + s.paused_total + s.planned_ms;
-                    // 只有专注结束才问备注，休息不问
-                    if s.kind == "work" {
+                    // 只有专注结束才问备注，休息不问；循环模式要无人值守地接下去，也不问（备注为空）
+                    if s.kind == "work" && !config.cycle.enabled {
                         s.awaiting_note = true;
+                    }
+                    // 程序关闭期间就已经到点的计时（刚恢复出来就发现结束了）不算“刚刚结束”，
+                    // 保持 recovered，循环模式就不会一开机自己开始下一段
+                    if now_ms() - s.ended_at <= 30_000 {
+                        s.recovered = false;
                     }
                     let _ = persist(&handle, s);
                     true
@@ -235,13 +335,27 @@ pub fn init(app: &mut tauri::App) -> Result<(), String> {
             last_try = std::time::Instant::now();
             spawn_write(handle.clone(), shared.clone());
         }
+        // 循环模式：记录写入后自动进入下一段（番茄→休息→番茄…）。放在线程里，主窗口关掉也照常循环
+        let advanced = {
+            let mut g = shared.lock().unwrap();
+            match g.as_ref().and_then(|s| loop_next(s, &config.cycle, now_ms())) {
+                Some(next) => {
+                    let _ = persist(&handle, &next);
+                    *g = Some(next);
+                    true
+                }
+                None => false,
+            }
+        };
+        if advanced {
+            notify(&handle);
+        }
         // 强制模式：休息运行中且开关开着就盖满屏，条件不成立就收起来。
-        // 每次 250ms 读一次 config，和 micro_break 线程同样的做法。
         let resting = {
             let g = shared.lock().unwrap();
             g.as_ref().map(|s| (s.kind.clone(), s.status == Status::Running))
         };
-        let force = crate::read_config(&handle).force_break;
+        let force = config.force_break;
         let want = resting.as_ref().map_or(false, |(kind, running)| {
             crate::force_break::break_wants_overlay(kind, *running, &force)
         });
@@ -286,28 +400,7 @@ pub fn timer_start(
         }
     }
     let planned_ms = (minutes * 60000.0).round() as i64;
-    let s = TimerState {
-        task,
-        planned_ms,
-        started_at,
-        paused_total: 0,
-        paused_at: None,
-        status: Status::Running,
-        actual_ms: 0,
-        completed: false,
-        ended_at: 0,
-        written: false,
-        session_id: None,
-        duration: None,
-        kind: default_kind(),
-        awaiting_note: false,
-        note: String::new(),
-        port,
-        work_ms: Some(planned_ms),
-        writing: false,
-        error: None,
-        recovered: false,
-    };
+    let s = fresh_state(task, planned_ms, "work", port, planned_ms, 0, started_at);
     persist(&app, &s)?;
     *g = Some(s);
     drop(g);
@@ -333,29 +426,17 @@ pub fn timer_start_break(
         Some(_) => return Err("要等番茄计时结束并写入记录后才能开始休息".to_string()),
         None => return Err("没有刚完成的番茄".to_string()),
     };
-    let s = TimerState {
-        task: prev.task,
-        planned_ms: (minutes * 60000.0).round() as i64,
-        started_at: now_ms(),
-        paused_total: 0,
-        paused_at: None,
-        status: Status::Running,
-        actual_ms: 0,
-        completed: false,
-        ended_at: 0,
-        written: false,
-        session_id: None,
-        duration: None,
-        kind: if long { "longBreak" } else { "shortBreak" }.to_string(),
-        awaiting_note: false,
-        note: String::new(),
+    // 休息之后接续的番茄沿用这个时长；手动开休息不动循环计数
+    let work_ms = prev.work_ms.unwrap_or(prev.planned_ms);
+    let s = fresh_state(
+        prev.task,
+        (minutes * 60000.0).round() as i64,
+        if long { "longBreak" } else { "shortBreak" },
         port,
-        // 休息之后接续的番茄沿用这个时长
-        work_ms: prev.work_ms.or(Some(prev.planned_ms)),
-        writing: false,
-        error: None,
-        recovered: false,
-    };
+        work_ms,
+        prev.cycle_count,
+        now_ms(),
+    );
     persist(&app, &s)?;
     *g = Some(s);
     drop(g);
@@ -391,29 +472,7 @@ pub fn timer_next_work(
         None => return Err("没有刚结束的休息".to_string()),
     };
     let planned_ms = plan_next_work(&prev, minutes)?;
-    let started_at = now_ms();
-    let s = TimerState {
-        task: prev.task,
-        planned_ms,
-        started_at,
-        paused_total: 0,
-        paused_at: None,
-        status: Status::Running,
-        actual_ms: 0,
-        completed: false,
-        ended_at: 0,
-        written: false,
-        session_id: None,
-        duration: None,
-        kind: default_kind(),
-        awaiting_note: false,
-        note: String::new(),
-        port,
-        work_ms: Some(planned_ms),
-        writing: false,
-        error: None,
-        recovered: false,
-    };
+    let s = fresh_state(prev.task, planned_ms, "work", port, planned_ms, prev.cycle_count, now_ms());
     persist(&app, &s)?;
     *g = Some(s);
     drop(g);
@@ -568,22 +627,91 @@ fn remind(app: &AppHandle) {
     }
 }
 
-/// 迷你窗口的外观：normal 是带标题栏的普通小窗，其余是无边框的紧凑样式（尺寸对应原插件的三种迷你样式）。
-#[tauri::command]
-pub fn set_mini_mode(app: AppHandle, mode: String) -> Result<(), String> {
-    let w = app.get_webview_window("mini").ok_or("迷你窗口未打开")?;
-    let (width, height, decorations) = match mode.as_str() {
+/// 迷你窗口各样式的 (宽, 高, 是否带标题栏)。紧凑样式全是无边框的固定尺寸。
+fn mini_geometry(mode: &str) -> (f64, f64, bool) {
+    match mode {
         "ring" => (64.0, 64.0, false),
         "bar" => (250.0, 46.0, false),
         "minimal" => (150.0, 22.0, false),
         _ => (250.0, 200.0, true),
-    };
+    }
+}
+
+static LAST_MINI_MODE: Mutex<String> = Mutex::new(String::new());
+
+/// 普通模式的最小尺寸（和 show_mini 建窗时一致）
+const MINI_NORMAL_MIN: (f64, f64) = (230.0, 170.0);
+
+/// 迷你窗口的外观：normal 是带标题栏的普通小窗，其余是无边框的紧凑样式（尺寸对应原插件的三种迷你样式）。
+#[tauri::command]
+pub fn set_mini_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    let w = app.get_webview_window("mini").ok_or("迷你窗口未打开")?;
+    *LAST_MINI_MODE.lock().unwrap() = mode.clone();
+    apply_mini_mode(&w, &mode)?;
+    // Windows 上切换标题栏后系统会异步重算窗口框，有时把紧凑窗口撑回较大的尺寸（界面显示异常、变大）。
+    // 稍等一下再按目标尺寸确认一次，保证最终尺寸不被系统改写
+    let w2 = w.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        // 这 200ms 里又切了样式就不再确认，免得用旧样式覆盖新样式
+        if *LAST_MINI_MODE.lock().unwrap() == mode {
+            let _ = apply_mini_mode(&w2, &mode);
+        }
+    });
+    Ok(())
+}
+
+fn apply_mini_mode(w: &tauri::WebviewWindow, mode: &str) -> Result<(), String> {
+    let (width, height, decorations) = mini_geometry(mode);
+    let e = |x: tauri::Error| x.to_string();
+    // 先放开最小、最大限制：建窗时设的最小尺寸（230×170）比所有紧凑样式都大，不放开就缩不到位
+    w.set_min_size(None::<tauri::Size>).map_err(e)?;
+    w.set_max_size(None::<tauri::Size>).map_err(e)?;
     // 普通模式可以拖边缘改大（备注输入框随之变大），紧凑样式尺寸固定
-    w.set_resizable(decorations).map_err(|e| e.to_string())?;
-    w.set_decorations(decorations).map_err(|e| e.to_string())?;
+    w.set_resizable(decorations).map_err(e)?;
+    w.set_decorations(decorations).map_err(e)?;
     // 无边框时不要系统阴影/边框，否则圆环外面会露出一个方框
-    w.set_shadow(decorations).map_err(|e| e.to_string())?;
-    w.set_size(tauri::LogicalSize::new(width, height)).map_err(|e| e.to_string())
+    w.set_shadow(decorations).map_err(e)?;
+    w.set_size(tauri::LogicalSize::new(width, height)).map_err(e)?;
+    if decorations {
+        w.set_min_size(Some(tauri::LogicalSize::new(MINI_NORMAL_MIN.0, MINI_NORMAL_MIN.1))).map_err(e)?;
+    } else {
+        // 紧凑样式把最小、最大都钉在目标尺寸上，系统和页面都撑不大
+        w.set_min_size(Some(tauri::LogicalSize::new(width, height))).map_err(e)?;
+        w.set_max_size(Some(tauri::LogicalSize::new(width, height))).map_err(e)?;
+    }
+    Ok(())
+}
+
+/// 位置还原：找不到迷你窗口时，把它移到主窗口正中间并唤起。
+/// 迷你窗口没开就先开一个。坐标用物理像素，多显示器、缩放不同都按主窗口所在位置算。
+#[tauri::command]
+pub async fn recall_mini(app: AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    let pos = main.outer_position().map_err(|e| e.to_string())?;
+    let size = main.outer_size().map_err(|e| e.to_string())?;
+    show_mini(&app)?;
+    let mini = app.get_webview_window("mini").ok_or("迷你窗口未打开")?;
+    // 刚创建的窗口可能还读不到尺寸，读不到就用当前样式的逻辑尺寸换算
+    let (mw, mh) = match mini.outer_size() {
+        Ok(s) if s.width > 0 && s.height > 0 => (s.width as i32, s.height as i32),
+        _ => {
+            let scale = mini.scale_factor().unwrap_or(1.0);
+            ((250.0 * scale) as i32, (200.0 * scale) as i32)
+        }
+    };
+    let (x, y) = center_in(pos.x, pos.y, size.width as i32, size.height as i32, mw, mh);
+    mini.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
+    let _ = mini.unminimize();
+    let _ = mini.show();
+    let _ = mini.set_always_on_top(true);
+    let _ = mini.set_focus();
+    Ok(())
+}
+
+/// 把 (iw×ih) 放到外框 (ox,oy,ow×oh) 正中间；里面比外面大时贴着外框左上角
+fn center_in(ox: i32, oy: i32, ow: i32, oh: i32, iw: i32, ih: i32) -> (i32, i32) {
+    (ox + ((ow - iw) / 2).max(0), oy + ((oh - ih) / 2).max(0))
 }
 
 pub fn show_mini(app: &AppHandle) -> Result<(), String> {
@@ -632,6 +760,7 @@ mod tests {
             note: String::new(),
             port: 6806,
             work_ms,
+            cycle_count: 0,
             writing: false,
             error: None,
             recovered: false,
@@ -672,5 +801,122 @@ mod tests {
         assert!(plan_next_work(&not_written, None).is_err());
         let work = st(Status::Finished, "work", true, Some(25 * 60_000));
         assert!(plan_next_work(&work, None).is_err());
+    }
+
+    fn cfg() -> CycleCfg {
+        CycleCfg { enabled: true, short_min: 5.0, long_min: 15.0, long_every: 4 }
+    }
+
+    /// 一个“自然到点、已写入”的已结束状态
+    fn done(kind: &str, count: u32) -> TimerState {
+        let mut s = st(Status::Finished, kind, true, Some(25 * 60_000));
+        s.cycle_count = count;
+        s.completed = true;
+        s
+    }
+
+    #[test]
+    fn loop_work_goes_to_short_break_and_counts() {
+        let n = loop_next(&done("work", 0), &cfg(), 1000).unwrap();
+        assert_eq!(n.kind, "shortBreak");
+        assert_eq!(n.planned_ms, 5 * 60_000);
+        assert_eq!(n.cycle_count, 1);
+        assert_eq!(n.status, Status::Running);
+        assert_eq!(n.work_ms, Some(25 * 60_000));
+    }
+
+    #[test]
+    fn loop_every_fourth_work_goes_to_long_break() {
+        let n = loop_next(&done("work", 3), &cfg(), 0).unwrap();
+        assert_eq!(n.kind, "longBreak");
+        assert_eq!(n.planned_ms, 15 * 60_000);
+        assert_eq!(n.cycle_count, 4);
+        let n = loop_next(&done("work", 4), &cfg(), 0).unwrap();
+        assert_eq!(n.kind, "shortBreak");
+    }
+
+    #[test]
+    fn loop_break_goes_back_to_work_with_same_duration() {
+        let n = loop_next(&done("shortBreak", 1), &cfg(), 0).unwrap();
+        assert_eq!(n.kind, "work");
+        assert_eq!(n.planned_ms, 25 * 60_000);
+        assert_eq!(n.cycle_count, 1);
+        assert_eq!(n.task.id, "reminder_1");
+    }
+
+    #[test]
+    fn loop_does_not_advance_when_off_or_unfinished_work() {
+        let off = CycleCfg { enabled: false, ..cfg() };
+        assert!(loop_next(&done("work", 0), &off, 0).is_none());
+        // 提前结束（completed=false）：用户主动停了，循环断开
+        let mut early = done("work", 0);
+        early.completed = false;
+        assert!(loop_next(&early, &cfg(), 0).is_none());
+        // 记录没写入 / 写入中 / 写入失败 / 等备注 / 程序重启恢复出来的：都不自动接
+        let mut s = done("work", 0);
+        s.written = false;
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+        let mut s = done("work", 0);
+        s.writing = true;
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+        let mut s = done("work", 0);
+        s.error = Some("x".to_string());
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+        let mut s = done("work", 0);
+        s.awaiting_note = true;
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+        let mut s = done("shortBreak", 1);
+        s.recovered = true;
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+        let mut s = done("work", 0);
+        s.status = Status::Running;
+        assert!(loop_next(&s, &cfg(), 0).is_none());
+    }
+
+    #[test]
+    fn loop_falls_back_on_bad_minutes_and_interval() {
+        let bad = CycleCfg { enabled: true, short_min: 0.0, long_min: -1.0, long_every: 0 };
+        // long_every=0 按 1 处理：每个番茄后都是长休息，时长非法退回 15 分钟
+        let n = loop_next(&done("work", 0), &bad, 0).unwrap();
+        assert_eq!(n.kind, "longBreak");
+        assert_eq!(n.planned_ms, 15 * 60_000);
+        assert!(bad.validate().is_err());
+        assert!(cfg().validate().is_ok());
+    }
+
+    #[test]
+    fn old_config_without_cycle_still_parses() {
+        let json = r#"{"kernel_path":"","workspace":"","port":6806}"#;
+        let c: crate::Config = serde_json::from_str(json).unwrap();
+        assert_eq!(c.cycle, CycleCfg::default());
+        assert!(!c.cycle.enabled);
+    }
+
+    #[test]
+    fn old_timer_state_without_cycle_count_still_parses() {
+        let json = r#"{"task":{"id":"a","title":"t"},"planned_ms":1,"started_at":0,"paused_total":0,"paused_at":null,
+            "status":"finished","actual_ms":1,"completed":true,"ended_at":1,"written":true,"session_id":null,"duration":null,"port":6806}"#;
+        let s: TimerState = serde_json::from_str(json).unwrap();
+        assert_eq!(s.cycle_count, 0);
+    }
+
+    #[test]
+    fn mini_compact_sizes_fit_below_normal_minimum() {
+        for m in ["ring", "bar", "minimal"] {
+            let (w, h, decor) = mini_geometry(m);
+            assert!(!decor);
+            // 这些尺寸都小于普通模式的最小尺寸，所以切换时必须先放开最小限制
+            assert!(w < MINI_NORMAL_MIN.0 || h < MINI_NORMAL_MIN.1);
+        }
+        assert_eq!(mini_geometry("normal"), (250.0, 200.0, true));
+    }
+
+    #[test]
+    fn center_in_centers_and_clamps() {
+        assert_eq!(center_in(100, 50, 800, 600, 250, 200), (375, 250));
+        // 里面比外面大：贴左上角，不往外偏
+        assert_eq!(center_in(100, 50, 200, 100, 250, 200), (100, 50));
+        // 多显示器负坐标
+        assert_eq!(center_in(-1920, 0, 800, 600, 250, 200), (-1645, 200));
     }
 }
