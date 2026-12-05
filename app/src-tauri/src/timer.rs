@@ -683,14 +683,34 @@ fn apply_mini_mode(w: &tauri::WebviewWindow, mode: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 位置还原：找不到迷你窗口时，把它移到主窗口正中间并唤起。
-/// 迷你窗口没开就先开一个。坐标用物理像素，多显示器、缩放不同都按主窗口所在位置算。
+/// 位置还原：找不到迷你窗口时，把它移到“当前能看到的地方”正中间并唤起。
+/// 迷你窗口没开就先开一个。坐标用物理像素，多显示器、缩放不同都按目标区域所在位置算。
 #[tauri::command]
 pub async fn recall_mini(app: AppHandle) -> Result<(), String> {
-    let main = app.get_webview_window("main").ok_or("找不到主窗口")?;
-    let pos = main.outer_position().map_err(|e| e.to_string())?;
-    let size = main.outer_size().map_err(|e| e.to_string())?;
-    show_mini(&app)?;
+    recall_mini_now(&app)
+}
+
+/// 目标区域：主窗口正显示着就用主窗口；主窗口隐藏或最小化（比如从托盘触发）就用主显示器
+fn recall_area(app: &AppHandle) -> Result<(i32, i32, i32, i32), String> {
+    if let Some(main) = app.get_webview_window("main") {
+        let visible = main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false);
+        if visible {
+            let pos = main.outer_position().map_err(|e| e.to_string())?;
+            let size = main.outer_size().map_err(|e| e.to_string())?;
+            return Ok((pos.x, pos.y, size.width as i32, size.height as i32));
+        }
+    }
+    let monitor = app
+        .primary_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or("找不到显示器")?;
+    let (p, s) = (monitor.position(), monitor.size());
+    Ok((p.x, p.y, s.width as i32, s.height as i32))
+}
+
+pub fn recall_mini_now(app: &AppHandle) -> Result<(), String> {
+    let (ox, oy, ow, oh) = recall_area(app)?;
+    show_mini(app)?;
     let mini = app.get_webview_window("mini").ok_or("迷你窗口未打开")?;
     // 刚创建的窗口可能还读不到尺寸，读不到就用当前样式的逻辑尺寸换算
     let (mw, mh) = match mini.outer_size() {
@@ -700,7 +720,7 @@ pub async fn recall_mini(app: AppHandle) -> Result<(), String> {
             ((250.0 * scale) as i32, (200.0 * scale) as i32)
         }
     };
-    let (x, y) = center_in(pos.x, pos.y, size.width as i32, size.height as i32, mw, mh);
+    let (x, y) = center_in(ox, oy, ow, oh, mw, mh);
     mini.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
     let _ = mini.unminimize();
     let _ = mini.show();

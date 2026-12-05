@@ -4,7 +4,10 @@
 <meta charset="utf-8">
 <title>番茄钟</title>
 <style>
-  :root { color-scheme: light dark; font-family: "Microsoft YaHei UI", system-ui, sans-serif; --fg: CanvasText; --bg: Canvas; --accent: #e5483d; }
+  /* 状态色固定含义：专注红、休息绿、暂停橙。休息绿和主窗口的 --ok 保持一致，改的时候两处一起看 */
+  :root { color-scheme: light dark; font-family: "Microsoft YaHei UI", system-ui, sans-serif; --fg: CanvasText; --bg: Canvas;
+    --focus: #e5483d; --rest: #2a8a3e; --pause: #e6a23c; --sub: #6b6b68; --accent: var(--focus); }
+  @media (prefers-color-scheme: dark) { :root { --rest: #5fc274; --sub: #a3a3a0; } }
   html, body { margin: 0; height: 100%; overflow: hidden; user-select: none; }
   body { box-sizing: border-box; }
   button { cursor: pointer; font: inherit; }
@@ -17,6 +20,8 @@
   #topbar { display: flex; align-items: center; gap: 6px; height: 22px; font-size: 12px; opacity: .85; }
   #topbar .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
   #ttitle { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #tloop { flex: none; border: 0; background: transparent; color: var(--sub); font-size: 11px; padding: 0 2px; }
+  #tloop:hover { color: var(--accent); }
   #tshrink { border: 0; background: transparent; color: inherit; font-size: 14px; padding: 0 4px; opacity: .6; }
   #tshrink:hover { opacity: 1; }
   #clock { flex: none; padding: 2px 0; font-size: 44px; line-height: 1.15; text-align: center; font-variant-numeric: tabular-nums; }
@@ -43,12 +48,12 @@
   /* 迷你模式：无边框、透明背景、可拖动，悬停才出按钮 */
   #compact { display: none; position: relative; width: 100%; height: 100%; }
   /* color-scheme 会让画布不透明，迷你模式要透明就必须去掉，颜色改用明确的变量 */
-  html.compact { color-scheme: normal; background: var(--bg); --fg: #222; --bg: #fff; --track: #dcdcd8; --btn: #e8e8e4; }
+  html.compact { color-scheme: normal; background: var(--bg); --fg: #222; --bg: #fff; --track: #dcdcd8; --btn: #e8e8e4; --tt: #fff; }
   @media (prefers-color-scheme: dark) { html.compact { --fg: #eee; --bg: #2b2b2b; --track: #484846; --btn: #3d3d3b; } }
   body.compact { background: var(--bg); color: var(--fg); }
   body.compact #normal { display: none; }
   body.compact #compact { display: block; }
-  .cbtn { border: 0; border-radius: 6px; background: rgba(255,255,255,.92); color: #2f2f2f; padding: 0; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
+  .cbtn { border: 0; border-radius: 6px; background: var(--btn); color: var(--fg); padding: 0; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
   .acts { display: none; gap: 3px; align-items: center; }
   #compact.hov .acts { display: flex; }
 
@@ -78,12 +83,12 @@
   #minimal .track { flex: 1; height: 6px; }
   #minimal .acts { position: absolute; inset: 0; justify-content: center; background: var(--bg); border-radius: 6px; }
   #minimal .cbtn { width: 16px; height: 16px; font-size: 9px; background: var(--btn); color: var(--fg); }
-  #minimal .tt { position: absolute; left: 0; right: 0; text-align: center; font-size: 9px; font-weight: 700; mix-blend-mode: difference; color: #fff; pointer-events: none; }
+  #minimal .tt { position: absolute; left: 0; right: 0; text-align: center; font-size: 9px; font-weight: 700; mix-blend-mode: difference; color: var(--tt); pointer-events: none; }
 </style>
 </head>
 <body>
   <div id="normal">
-    <div id="topbar"><span class="dot"></span><span id="ttitle"></span><button id="tshrink" title="切换到迷你模式" aria-label="切换到迷你模式">⇄</button></div>
+    <div id="topbar"><span class="dot"></span><span id="ttitle"></span><button id="tloop" style="display:none"></button><button id="tshrink" title="切换到迷你模式" aria-label="切换到迷你模式">⇄</button></div>
     <div id="clock">--:--</div>
     <div id="nprog"><div id="nfill"></div></div>
     <div id="info"></div>
@@ -141,8 +146,19 @@ let applied = null;
 // 没有计时、或结束后还要处理（清除/重试/放弃）时，回到普通模式，因为迷你模式没有这些按钮
 // 循环模式开着时，番茄/休息一到点后台会马上接下一段：别为这一小会儿切回普通模式，
 // 否则每个循环窗口都要 紧凑→普通→紧凑 地来回改尺寸。出错（写入失败）、要备注、重启恢复的状态才回普通模式
-let loopOn = false;
-const refreshLoop = () => invoke("get_config").then((c) => { loopOn = !!(c && c.cycle && c.cycle.enabled); }).catch(() => {});
+let loopOn = false, loopEvery = 4;
+const refreshLoop = () => invoke("get_config").then((c) => {
+  loopOn = !!(c && c.cycle && c.cycle.enabled);
+  loopEvery = (c && c.cycle && c.cycle.long_every) || 4;
+}).catch(() => {});
+// 循环进度：专注中是“正在做的第几个”，休息中是“已完成几个”，满一轮（长休息）显示 4/4
+function loopLabel() {
+  if (!loopOn) return "";
+  if (!st) return last ? "循环" : "";
+  const n = st.cycle_count || 0;
+  const x = !st.kind || st.kind === "work" ? (n % loopEvery) + 1 : n > 0 && n % loopEvery === 0 ? loopEvery : n % loopEvery;
+  return `循环 ${x}/${loopEvery}`;
+}
 function effectiveMode() {
   const looping = loopOn && !!st && st.status === "finished" && st.completed && !st.awaiting_note && !st.error && !st.recovered;
   const live = (st && st.status !== "finished") || (!st && !!last) || looping;
@@ -219,11 +235,17 @@ function render() {
   // 休息阶段整体改绿色，专注红色，暂停橙色
   document.documentElement.style.setProperty(
     "--accent",
-    !st ? "#e5483d" : st.status === "paused" ? "#e6a23c" : isBreak ? "#2f9e44" : "#e5483d",
+    !st ? "var(--focus)" : st.status === "paused" ? "var(--pause)" : isBreak ? "var(--rest)" : "var(--focus)",
   );
+  // 循环进度：普通模式在顶栏（点一下关闭循环），横条放在标题前，圆环和极简只在悬停提示里写
+  const ll = loopLabel();
+  $("tloop").style.display = ll && f.canPause || ll && ready ? "" : "none";
+  $("tloop").textContent = ll;
+  $("tloop").title = "循环模式已开启，点一下关闭";
+  $("ring").title = $("minimal").title = ll ? `${ll}（${isBreak ? "休息中" : "专注中"}）` : "";
   $("rt").textContent = time;
   $("bc").textContent = time;
-  $("bt").textContent = st ? st.task.title : ready ? last.task.title || "自由专注" : "";
+  $("bt").textContent = (ll ? ll + " · " : "") + (st ? st.task.title : ready ? last.task.title || "自由专注" : "");
   // 准备开始时，迷你模式里的 ⏯ 变成 ▶（开始），⏹ 隐藏
   for (const b of document.querySelectorAll('#compact [data-act="pause"]')) { b.textContent = ready ? "▶" : "⏯"; b.title = ready ? "开始" : "暂停/继续"; }
   for (const b of document.querySelectorAll('#compact [data-act="end"]')) b.style.display = ready ? "none" : "";
@@ -268,6 +290,7 @@ $("tdiscard").onclick = () => {
   clearTimeout(discardArm); discardArm = null; $("tdiscard").textContent = "放弃";
   cmd("timer_discard");
 };
+$("tloop").onclick = () => cmd("set_cycle_enabled", { enabled: false }).then(refreshLoop);
 $("tshrink").onclick = () => setPreferred(STYLES.includes(preferred) ? preferred : "bar");
 
 // 点时区时间：回主窗口设置 5h limit（跨窗口 show/focus 没有权限，走后端命令）
@@ -316,6 +339,7 @@ compactEl.addEventListener("mouseleave", () => setHover(false));
 window.addEventListener("blur", () => setHover(false));
 
 window.__TAURI__.event.listen("timer-changed", () => { refreshLoop(); load(); });
+window.__TAURI__.event.listen("config-changed", refreshLoop);
 setInterval(render, 250);
 setInterval(refreshLoop, 3000);
 refreshLoop();

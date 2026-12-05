@@ -166,9 +166,6 @@
           <input id="minutes" type="number" min="0.1" step="any" value="25" title="自定义分钟数">
           <span style="align-self:center;color:var(--sub);font-size:12px">分钟</span>
         </div>
-        <div class="sc" style="margin-bottom:12px">
-          <label class="sr"><span class="sl">循环模式<small>番茄到点自动休息，休息完自动开始下一个番茄；每 4 个番茄接一次长休息，时长见设置页</small></span><input id="loop_on" type="checkbox" class="sw"></label>
-        </div>
         <div class="btns"><button class="primary" id="tstart" style="min-width:160px;padding:9px 0">开始</button></div>
       </div>
 
@@ -193,14 +190,19 @@
         <div class="btns">
           <button id="tretry" style="display:none">重试写入</button>
           <button id="tdiscard" style="display:none">放弃记录</button>
+          <button class="primary" id="tnext" style="display:none" title="沿用同一个任务继续下一个番茄">继续专注</button>
           <button class="primary" id="tclear">完成</button>
         </div>
       </div>
 
-      <div class="btns" style="margin-top:18px">
+      <div class="sc" style="margin-top:18px">
+        <label class="sr"><span class="sl">循环模式<small id="loopsub"></small></span><input id="loop_on" type="checkbox" class="sw"></label>
+      </div>
+
+      <div class="btns" style="margin-top:12px">
         <button class="ghost" id="tmini">迷你窗口</button>
+        <button class="ghost" id="trecall" title="迷你窗口找不到时，点这里把它移到当前主窗口正中间" aria-label="找回迷你窗口">找回</button>
         <button class="ghost" id="tnotes" title="悬浮在桌面上的待办小笔记，番茄期间随手记做了什么">悬浮笔记</button>
-        <button class="ghost" id="trecall" title="迷你窗口找不到时，点这里把它移到当前主窗口正中间" aria-label="找回迷你窗口">⌖</button>
       </div>
     </section>
 
@@ -328,13 +330,6 @@ const readConfig = () => ({
     short: $("force_short").checked,
     long: $("force_long").checked,
   },
-  // 循环模式：休息时长取设置页的短/长休息分钟数；框里是空的或不合法就用默认值，免得拖累别的设置保存
-  cycle: {
-    enabled: $("loop_on").checked,
-    short_min: Number($("bshort").value) > 0 ? Number($("bshort").value) : 5,
-    long_min: Number($("blong").value) > 0 ? Number($("blong").value) : 15,
-    long_every: 4,
-  },
 });
 
 let msgTimer = null;
@@ -423,6 +418,7 @@ $("done").onchange = searchTasks;
 
 // ---- 番茄钟：计时和状态都在后端，这里只是视图（迷你窗口读同一份状态） ----
 let timerState = null;
+let loopCfg = { enabled: false, long_every: 4 }; // 循环模式配置（后台是唯一真相，这里只是缓存）
 async function loadTimer() {
   try { timerState = await invoke("timer_get"); } catch (e) { say(String(e), false); }
   renderClock();
@@ -443,7 +439,9 @@ function renderClock() {
   $("clock").textContent = TimerView.fmt(remaining);
   document.title = s && s.status !== "finished" ? `${TimerView.fmt(remaining)} 思源番茄钟` : "思源番茄钟";
   const brk = s && s.kind && s.kind !== "work";
-  $("phase").textContent = !s ? "准备开始" : s.status === "finished" ? (brk ? "休息结束" : s.completed ? "已完成" : "已提前结束") : s.status === "paused" ? "已暂停" : brk ? (s.kind === "longBreak" ? "长休息中" : "短休息中") : "专注中";
+  $("phase").textContent = (!s ? "准备开始" : s.status === "finished" ? (brk ? "休息结束" : s.completed ? "已完成" : "已提前结束") : s.status === "paused" ? "已暂停" : brk ? (s.kind === "longBreak" ? "长休息中" : "短休息中") : "专注中")
+    + (loopCfg.enabled && s && s.status !== "finished" ? " · 循环" : "");
+  renderLoop(s);
 
   $("g-pre").classList.toggle("on", !s);
   $("g-run").classList.toggle("on", !!s && s.status !== "finished");
@@ -455,6 +453,10 @@ function renderClock() {
   if (f.awaitingNote && !noteShown) setTimeout(() => $("notetext").focus(), 0);
   noteShown = f.awaitingNote;
   $("breakbtns").style.display = f.canBreak ? "" : "none";
+  // 休息写入后可以一键接续下一个番茄（和迷你窗口一致）
+  $("tnext").style.display = f.canNext ? "" : "none";
+  $("tclear").classList.toggle("primary", !f.canNext);
+  if (f.canNext) $("tnext").textContent = `继续专注 ${Math.round((s.work_ms || 25 * 60000) / 60000)} 分钟`;
   $("tretry").style.display = f.canRetry ? "" : "none";
   $("tdiscard").style.display = f.canDiscard ? "" : "none";
   $("tclear").disabled = !f.canClear; // 记录没写成功前不允许清除，避免丢记录
@@ -481,12 +483,36 @@ $("tdiscard").onclick = () => { if (confirm("放弃后这次计时不会写入�
 $("tmini").onclick = () => cmd("open_mini");
 $("tnotes").onclick = () => cmd("open_notes");
 $("trecall").onclick = async () => { if (await cmd("recall_mini")) say("已把迷你窗口移到这里"); };
-// 循环模式开关：存进配置，后台线程读它；保存失败就把开关退回原样
+// 循环模式：开关和休息时长走专门的命令，不经过整张设置表单（别的设置不合法也不影响它，几个窗口也不会互相盖回去）
+function renderLoop(s = timerState) {
+  const on = loopCfg.enabled, every = loopCfg.long_every || 4;
+  let text = on ? `已开启：到点自动休息，每 ${every} 个番茄接一次长休息；番茄到点不问备注` : `番茄到点自动休息，休息完自动开始下一个；开启后番茄到点不问备注`;
+  if (on && s) {
+    const n = s.cycle_count || 0;
+    if (s.status === "finished") {
+      text = s.completed && !s.error ? "循环中 · 记录写入后自动继续" : "循环已停下：提前结束或写入失败，处理后手动开始";
+    } else if (s.kind === "longBreak") text = "循环中 · 长休息，之后开始新一轮";
+    else if (s.kind === "shortBreak") text = "循环中 · 休息后开始下一个番茄";
+    else text = `循环中 · 第 ${(n % every) + 1}/${every} 个番茄，之后${(n + 1) % every === 0 ? "长休息" : "短休息"}`;
+  }
+  $("loopsub").textContent = text;
+  if ($("loop_on").checked !== on) $("loop_on").checked = on;
+}
+async function loadLoop() {
+  try {
+    const c = await invoke("get_config");
+    loopCfg = { enabled: !!(c.cycle && c.cycle.enabled), long_every: (c.cycle && c.cycle.long_every) || 4 };
+  } catch {}
+  renderLoop();
+}
 $("loop_on").onchange = async () => {
-  const was = !$("loop_on").checked;
-  if (await cmd("save_config", { config: readConfig() })) say($("loop_on").checked ? "循环模式已开启" : "循环模式已关闭");
-  else $("loop_on").checked = was;
+  const want = $("loop_on").checked;
+  if (await cmd("set_cycle_enabled", { enabled: want })) { loopCfg.enabled = want; say(want ? "循环模式已开启" : "循环模式已关闭"); }
+  else $("loop_on").checked = !want;
+  renderLoop();
 };
+window.__TAURI__.event.listen("config-changed", loadLoop);
+$("tnext").onclick = () => cmd("timer_next_work", { minutes: null, port: port() });
 
 // ---- 最近用过的任务（C2）：只存在本机，选任务开始计时时记一笔 ----
 const RECENT_MAX = 6;
@@ -600,8 +626,12 @@ $("autostart").onchange = async () => {
 for (const [id, key, long] of [["bshort", "breakShort", false], ["blong", "breakLong", true]]) {
   $(id).value = TimerView.breakMinutes(long);
   $(id).oninput = () => { try { localStorage.setItem(key, $(id).value); } catch {} };
-  // 循环模式开着时，改完休息时长要同步给后台
-  $(id).onchange = () => { if ($("loop_on").checked) cmd("save_config", { config: readConfig() }); };
+  // 休息时长同步给后台（循环模式用）
+  $(id).onchange = () => syncBreakMinutes();
+}
+function syncBreakMinutes() {
+  const s = Number($("bshort").value), l = Number($("blong").value);
+  if (s > 0 && l > 0) cmd("set_cycle_minutes", { shortMin: s, longMin: l });
 }
 // ---- 5h limit 时区：设置存 localStorage，迷你窗口读同一份（同源）----
 const TZ_BJ = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -718,7 +748,9 @@ setInterval(renderClock, 250);
   const c = await invoke("get_config");
   $("kernel_path").value = c.kernel_path; $("workspace").value = c.workspace; $("port").value = c.port; $("api_token").value = c.api_token || "";
   $("sync_enabled").checked = c.sync_enabled !== false;
-  $("loop_on").checked = !!(c.cycle && c.cycle.enabled);
+  loopCfg = { enabled: !!(c.cycle && c.cycle.enabled), long_every: (c.cycle && c.cycle.long_every) || 4 };
+  $("loop_on").checked = loopCfg.enabled;
+  syncBreakMinutes(); // 休息时长原来只存在本机，启动时把它同步给后台一次
   const micro = c.micro_break || {};
   $("micro_enabled").checked = micro.enabled === true;
   const force = c.force_break || {};

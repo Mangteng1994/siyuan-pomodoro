@@ -126,27 +126,66 @@ fn owned_kernel(dir: &PathBuf, port: u16) -> Option<PidFile> {
     }
 }
 
+/// 读磁盘上的配置：没有文件给默认值，文件损坏就报错（绝不用默认值覆盖掉坏文件）
+fn load_config_file(app: &tauri::AppHandle) -> Result<Config, String> {
+    let path = config_dir(app)?.join("config.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("配置文件损坏：{e}")),
+        Err(_) => Ok(Config::default()),
+    }
+}
+
+fn write_config_file(app: &tauri::AppHandle, config: &Config) -> Result<(), String> {
+    let path = config_dir(app)?.join("config.json");
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(tmp, path).map_err(|e| e.to_string())
+}
+
+/// 配置的“读—改—写”不能交叉：保存整张表单和单独改循环模式可能同时发生
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
 fn get_config(app: tauri::AppHandle) -> Result<Config, String> {
-    let path = config_dir(&app)?.join("config.json");
-    let config = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("配置文件损坏：{e}"))?,
-        Err(_) => Config::default(),
-    };
+    let config = load_config_file(&app)?;
     mcp::set_api_token(&config.api_token);
     Ok(config)
 }
 
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, config: Config) -> Result<(), String> {
+    let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = config;
+    // 循环模式由专门的命令修改，整表保存时保留磁盘上的值，免得别的窗口刚改的开关被旧表单盖回去
+    config.cycle = load_config_file(&app).map(|c| c.cycle).unwrap_or_default();
     config.micro_break.validate()?;
-    config.cycle.validate()?;
     mcp::set_api_token(&config.api_token);
-    let path = config_dir(&app)?.join("config.json");
-    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(tmp, path).map_err(|e| e.to_string())
+    write_config_file(&app, &config)
+}
+
+/// 只改循环模式的某几项并通知所有窗口同步（不经过整张设置表单，别的设置不合法也不影响它）
+fn update_cycle(app: &tauri::AppHandle, f: impl FnOnce(&mut timer::CycleCfg)) -> Result<(), String> {
+    let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = load_config_file(app)?;
+    f(&mut config.cycle);
+    config.cycle.validate()?;
+    write_config_file(app, &config)?;
+    let _ = app.emit("config-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn set_cycle_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    update_cycle(&app, |c| c.enabled = enabled)
+}
+
+#[tauri::command]
+fn set_cycle_minutes(app: tauri::AppHandle, short_min: f64, long_min: f64) -> Result<(), String> {
+    update_cycle(&app, |c| {
+        c.short_min = short_min;
+        c.long_min = long_min;
+    })
 }
 
 #[tauri::command]
@@ -357,9 +396,10 @@ fn init_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open_main = MenuItem::with_id(app, "main", "打开主窗口", true, None::<&str>)?;
     let open_mini = MenuItem::with_id(app, "mini", "打开迷你窗口", true, None::<&str>)?;
+    let recall = MenuItem::with_id(app, "recall", "找回迷你窗口", true, None::<&str>)?;
     let open_notes = MenuItem::with_id(app, "notes", "打开悬浮笔记", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出（计时靠记录文件，下次启动恢复）", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_main, &open_mini, &open_notes, &quit])?;
+    let menu = Menu::with_items(app, &[&open_main, &open_mini, &recall, &open_notes, &quit])?;
     let mut builder = TrayIconBuilder::new()
         .tooltip("思源番茄钟")
         .menu(&menu)
@@ -368,6 +408,13 @@ fn init_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "main" => show_main(app),
             "mini" => {
                 let _ = timer::show_mini(app);
+            }
+            "recall" => {
+                // 要建窗口，放到单独线程里做，别堵住托盘的事件循环
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let _ = timer::recall_mini_now(&app);
+                });
             }
             "notes" => {
                 let _ = notes::show_notes(app);
@@ -453,6 +500,8 @@ fn main() {
             timer::open_mini,
             timer::set_mini_mode,
             timer::recall_mini,
+            set_cycle_enabled,
+            set_cycle_minutes,
             open_tz_settings,
             sync::sync_status,
             sync::sync_now,
